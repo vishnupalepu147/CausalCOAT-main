@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>分布式 LLM 因果效应估计 · 原型系统</title>
+<style>
+  :root{
+    --bg:#f4f6fb; --card:#ffffff; --ink:#1f2a44; --sub:#66738c;
+    --line:#e3e8f0; --brand:#3b6cf6; --accent:#e5484d; --ok:#12a594;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font-family:"Segoe UI","Microsoft YaHei",system-ui,-apple-system,sans-serif;}
+  header{background:linear-gradient(120deg,#20315e,#3b6cf6);color:#fff;padding:22px 28px;}
+  header h1{margin:0;font-size:20px;font-weight:600;letter-spacing:.3px}
+  header p{margin:6px 0 0;font-size:13px;opacity:.85}
+  .wrap{max-width:1180px;margin:0 auto;padding:20px 22px 60px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;
+        box-shadow:0 1px 3px rgba(20,40,80,.05);padding:16px 18px;margin-bottom:18px}
+  .card h3{margin:0 0 12px;font-size:14px;color:var(--sub);font-weight:600;letter-spacing:.3px}
+  .controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;align-items:end}
+  label{display:block;font-size:12px;color:var(--sub);margin-bottom:4px}
+  input,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;
+        font-size:13px;color:var(--ink);background:#fbfcff}
+  input:focus,select:focus{outline:none;border-color:var(--brand);background:#fff}
+  button{margin-top:14px;padding:10px 22px;border:none;border-radius:8px;background:var(--brand);
+        color:#fff;font-size:14px;font-weight:600;cursor:pointer;transition:.15s}
+  button:hover{background:#2b58da}
+  button:disabled{background:#9db1e6;cursor:not-allowed}
+  .status{margin-top:10px;font-size:13px;color:var(--sub);min-height:18px}
+  .status.err{color:var(--accent)}
+  .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+  .metric{background:#f8faff;border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .metric .k{font-size:12px;color:var(--sub)}
+  .metric .v{font-size:22px;font-weight:700;margin-top:4px}
+  .metric .v small{font-size:12px;font-weight:500;color:var(--sub)}
+  .metric.hi .v{color:var(--accent)}
+  .metric.ok .v{color:var(--ok)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:18px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left}
+  th{color:var(--sub);font-weight:600;background:#f8faff}
+  td.num{font-variant-numeric:tabular-nums;text-align:right}
+  .badge{display:inline-block;padding:2px 8px;border-radius:20px;font-size:11px;
+         background:#e7f7f3;color:var(--ok);font-weight:600}
+  .muted{color:var(--sub);font-size:12px;margin-top:8px}
+  .hidden{display:none}
+  svg{display:block;overflow:visible}
+</style>
+</head>
+<body>
+<header>
+  <h1>分布式 LLM 因果效应估计 · 原型系统</h1>
+  <p>LLM 特征提取 &rarr; 随机投影降维 &rarr; 分布式优化求解器（充分统计量聚合 OLS）&rarr; 因果效应可视化</p>
+</header>
+
+<div class="wrap">
+  <div class="card">
+    <h3>① 配置</h3>
+    <div class="controls">
+      <div>
+        <label>数据集</label>
+        <select id="dataset"></select>
+      </div>
+      <div>
+        <label>处理变量 t</label>
+        <input id="treatment" placeholder="留空用默认" />
+      </div>
+      <div>
+        <label>结果变量 y</label>
+        <input id="outcome" placeholder="留空用默认" />
+      </div>
+      <div>
+        <label>特征来源</label>
+        <select id="feature_source">
+          <option value="coat">COAT / LLM 特征</option>
+          <option value="raw">原始数值列</option>
+        </select>
+      </div>
+      <div>
+        <label>参与方(节点)数</label>
+        <input id="num_nodes" type="number" value="4" min="1" max="64" />
+      </div>
+      <div>
+        <label>投影目标维度 k</label>
+        <input id="target_dim" type="number" value="3" min="1" max="512" />
+      </div>
+      <div>
+        <label>随机种子</label>
+        <input id="seed" type="number" value="42" />
+      </div>
+    </div>
+    <button id="run">运行分布式估计</button>
+    <div class="status" id="status"></div>
+    <div class="muted" id="datasetInfo"></div>
+  </div>
+
+  <div id="results" class="hidden">
+    <div class="card">
+      <h3>② 因果效应概要</h3>
+      <div class="metrics" id="summary"></div>
+    </div>
+
+    <div class="card">
+      <h3>③ 处理效应与置信区间（森林图）</h3>
+      <div id="forest"></div>
+      <div class="muted" id="solverInfo"></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h3>各节点样本数</h3>
+        <div id="chartNodes"></div>
+      </div>
+      <div class="card">
+        <h3>各节点本地 RSS</h3>
+        <div id="chartRss"></div>
+      </div>
+      <div class="card">
+        <h3>JL 降维距离保持性（原始距离 vs 降维距离）</h3>
+        <div id="chartScatter"></div>
+      </div>
+      <div class="card">
+        <h3>投影失真分布</h3>
+        <div id="chartHist"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>④ 系数明细</h3>
+      <table id="coefTable">
+        <thead><tr><th>变量</th><th>系数</th><th>标准误</th><th>95% CI 下界</th><th>95% CI 上界</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (x, d = 4) => (x === null || x === undefined || isNaN(x)) ? "-" : Number(x).toFixed(d);
+const esc = (s) => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+/* ---------- SVG 图表工具 ---------- */
+function svgWrap(w, h, defs, inner) {
+  return `<svg viewBox="0 0 ${w} ${h}" width="100%" preserveAspectRatio="xMidYMid meet">${defs || ""}${inner}</svg>`;
+}
+
+/* 森林图：每个系数一个点 + 误差条 */
+function forestPlot(coefs) {
+  const W = 720, H = Math.max(170, 70 + coefs.length * 34);
+  const m = { l: 130, r: 150, t: 30, b: 34 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  let lo = Infinity, hi = -Infinity;
+  coefs.forEach(c => { lo = Math.min(lo, c.ci_lower); hi = Math.max(hi, c.ci_upper); });
+  if (!isFinite(lo)) { lo = -1; hi = 1; }
+  const pad = (hi - lo) * 0.08 || 1; lo -= pad; hi += pad;
+  const x = v => m.l + (v - lo) / (hi - lo) * iw;
+
+  let g = "";
+  // x 轴刻度
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (hi - lo) * i / 4, px = x(v);
+    g += `<line x1="${px}" y1="${m.t}" x2="${px}" y2="${m.t + ih}" stroke="#eef2f8"/>`;
+    g += `<text x="${px}" y="${m.t + ih + 18}" text-anchor="middle" font-size="11" fill="#8894aa">${fmt(v, 2)}</text>`;
+  }
+  const zx = x(0);
+  g += `<line x1="${zx}" y1="${m.t}" x2="${zx}" y2="${m.t + ih}" stroke="#c9d3e0" stroke-dasharray="4 4"/>`;
+
+  coefs.forEach((c, i) => {
+    const cy = m.t + (i + 0.5) * (ih / coefs.length);
+    const col = i === 0 ? "#8a94a6" : (i === 1 ? "#e5484d" : "#3b6cf6");
+    const x1 = x(c.ci_lower), x2 = x(c.ci_upper), cx = x(c.coef);
+    g += `<line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="${col}" stroke-width="2"/>`;
+    g += `<line x1="${x1}" y1="${cy - 5}" x2="${x1}" y2="${cy + 5}" stroke="${col}" stroke-width="2"/>`;
+    g += `<line x1="${x2}" y1="${cy - 5}" x2="${x2}" y2="${cy + 5}" stroke="${col}" stroke-width="2"/>`;
+    g += `<circle cx="${cx}" cy="${cy}" r="4.5" fill="${col}"/>`;
+    g += `<text x="${m.l - 12}" y="${cy + 4}" text-anchor="end" font-size="13" fill="#33415c">${esc(c.name)}</text>`;
+    g += `<text x="${W - m.r + 12}" y="${cy + 4}" font-size="12" fill="#55627a">${fmt(c.coef, 3)} [${fmt(c.ci_lower, 2)}, ${fmt(c.ci_upper, 2)}]</text>`;
+  });
+  return svgWrap(W, H, null, g);
+}
+
+/* 竖直柱状图 */
+function barChart(labels, values, color) {
+  const W = 460, H = 300, m = { l: 52, r: 16, t: 24, b: 54 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const hi = Math.max(...values, 1) * 1.15;
+  const y = v => m.t + ih - (v / hi) * ih;
+  let g = "";
+  for (let i = 0; i <= 4; i++) {
+    const v = hi * i / 4, py = y(v);
+    g += `<line x1="${m.l}" y1="${py}" x2="${m.l + iw}" y2="${py}" stroke="#eef2f8"/>`;
+    g += `<text x="${m.l - 8}" y="${py + 4}" text-anchor="end" font-size="11" fill="#8894aa">${fmt(v, v < 10 ? 1 : 0)}</text>`;
+  }
+  const bw = iw / values.length * 0.6;
+  values.forEach((v, i) => {
+    const cx = m.l + (i + 0.5) * (iw / values.length);
+    const bh = Math.max(1, (v / hi) * ih);
+    g += `<rect x="${cx - bw / 2}" y="${y(v)}" width="${bw}" height="${bh}" rx="3" fill="${color}"/>`;
+    g += `<text x="${cx}" y="${y(v) - 6}" text-anchor="middle" font-size="11" fill="#55627a">${fmt(v, 1)}</text>`;
+    g += `<text x="${cx}" y="${m.t + ih + 18}" text-anchor="middle" font-size="11" fill="#8894aa">节点${labels[i]}</text>`;
+  });
+  return svgWrap(W, H, null, g);
+}
+
+/* 散点图：原始距离 vs 降维距离 */
+function scatterChart(orig, reduced) {
+  const W = 460, H = 300, m = { l: 56, r: 18, t: 20, b: 46 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const all = orig.concat(reduced);
+  const hi = Math.max(...all, 1e-9) * 1.08;
+  const x = v => m.l + v / hi * iw;
+  const y = v => m.t + ih - v / hi * ih;
+  let g = "";
+  for (let i = 0; i <= 4; i++) {
+    const v = hi * i / 4;
+    g += `<line x1="${m.l}" y1="${y(v)}" x2="${m.l + iw}" y2="${y(v)}" stroke="#eef2f8"/>`;
+    g += `<text x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="#8894aa">${fmt(v, 1)}</text>`;
+    g += `<text x="${x(v)}" y="${m.t + ih + 18}" text-anchor="middle" font-size="11" fill="#8894aa">${fmt(v, 1)}</text>`;
+  }
+  g += `<line x1="${x(0)}" y1="${y(0)}" x2="${x(hi)}" y2="${y(hi)}" stroke="#c9d3e0" stroke-dasharray="5 4"/>`;
+  for (let i = 0; i < orig.length; i++) {
+    g += `<circle cx="${x(orig[i])}" cy="${y(reduced[i])}" r="2.4" fill="#3b6cf6" opacity="0.55"/>`;
+  }
+  g += `<text x="${m.l + iw / 2}" y="${H - 6}" text-anchor="middle" font-size="12" fill="#66738c">原始距离</text>`;
+  g += `<text x="14" y="${m.t + ih / 2}" text-anchor="middle" font-size="12" fill="#66738c" transform="rotate(-90 14 ${m.t + ih / 2})">降维距离</text>`;
+  return svgWrap(W, H, null, g);
+}
+
+/* 直方图 */
+function histChart(edges, counts) {
+  const W = 460, H = 300, m = { l: 52, r: 18, t: 24, b: 46 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const hi = Math.max(...counts, 1) * 1.15;
+  const y = v => m.t + ih - (v / hi) * ih;
+  const lo = edges[0], up = edges[edges.length - 1];
+  const bw = iw / counts.length;
+  let g = "";
+  for (let i = 0; i <= 4; i++) {
+    const v = hi * i / 4, py = y(v);
+    g += `<line x1="${m.l}" y1="${py}" x2="${m.l + iw}" y2="${py}" stroke="#eef2f8"/>`;
+    g += `<text x="${m.l - 8}" y="${py + 4}" text-anchor="end" font-size="11" fill="#8894aa">${Math.round(v)}</text>`;
+  }
+  counts.forEach((c, i) => {
+    const x = m.l + i * bw;
+    g += `<rect x="${x + 1}" y="${y(c)}" width="${bw - 2}" height="${Math.max(0, m.t + ih - y(c))}" fill="#12a594" opacity="0.85"/>`;
+  });
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (up - lo) * i / 4, px = m.l + (v - lo) / (up - lo) * iw;
+    g += `<text x="${px}" y="${m.t + ih + 18}" text-anchor="middle" font-size="11" fill="#8894aa">${fmt(v, 2)}</text>`;
+  }
+  g += `<text x="${m.l + iw / 2}" y="${H - 6}" text-anchor="middle" font-size="12" fill="#66738c">相对失真 |d'-d| / d</text>`;
+  return svgWrap(W, H, null, g);
+}
+
+/* ---------- 页面逻辑 ---------- */
+let DATASETS = [];
+
+async function loadDatasets() {
+  const res = await fetch("/api/datasets");
+  const data = await res.json();
+  DATASETS = data.datasets || [];
+  const sel = $("dataset");
+  sel.innerHTML = DATASETS.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join("");
+  sel.onchange = updateDatasetInfo;
+  updateDatasetInfo();
+}
+
+function updateDatasetInfo() {
+  const d = DATASETS.find(x => x.id === $("dataset").value);
+  if (!d) { $("datasetInfo").textContent = ""; return; }
+  $("treatment").placeholder = "默认: " + d.default_treatment;
+  $("outcome").placeholder = "默认: " + d.default_outcome;
+  const feat = (d.llm_features || []).join(", ");
+  $("datasetInfo").textContent =
+    `${d.desc || ""} | 样本数 ${d.n_rows ?? "-"} | LLM 特征(${d.llm_feature_dim ?? 0}维): ${feat}` +
+    (d.error ? ` | 警告: ${d.error}` : "");
+}
+
+async function run() {
+  const btn = $("run");
+  btn.disabled = true;
+  $("status").className = "status";
+  $("status").textContent = "正在运行分布式流程 ...";
+
+  const body = {
+    dataset: $("dataset").value,
+    treatment: $("treatment").value.trim() || null,
+    outcome: $("outcome").value.trim() || null,
+    feature_source: $("feature_source").value,
+    num_nodes: parseInt($("num_nodes").value, 10) || 4,
+    target_dim: parseInt($("target_dim").value, 10) || 3,
+    seed: parseInt($("seed").value, 10) || 42,
+  };
+
+  try {
+    const res = await fetch("/api/runs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "运行失败");
+    render(data);
+    $("status").textContent = `完成 · run_id = ${data.run_id}`;
+  } catch (e) {
+    $("status").className = "status err";
+    $("status").textContent = "错误: " + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function metric(k, v, cls) {
+  return `<div class="metric ${cls || ""}"><div class="k">${k}</div><div class="v">${v}</div></div>`;
+}
+
+function render(data) {
+  $("results").classList.remove("hidden");
+  const s = data.summary;
+
+  $("summary").innerHTML = [
+    metric("处理效应 ATE", fmt(s.ate, 4), "hi"),
+    metric("标准误 SE", fmt(s.se, 4)),
+    metric("95% 置信区间", `[${fmt(s.ci_lower, 3)}, ${fmt(s.ci_upper, 3)}]`),
+    metric("样本数 / 节点数", `${s.n_samples} <small>/ ${s.num_nodes}</small>`),
+    metric("特征维度", `${s.original_dim} <small>&rarr; ${s.target_dim}</small>`),
+    metric("模型 R²", fmt(s.r2, 4), "ok"),
+    metric("分布式 vs 集中式误差", Number(s.coef_error).toExponential(2),
+           s.coef_error < 1e-8 ? "ok" : ""),
+  ].join("");
+
+  $("forest").innerHTML = forestPlot(data.coefficients);
+
+  const hashes = [...new Set(data.nodes.map(n => n.matrix_hash))];
+  const consistent = hashes.length === 1;
+  $("solverInfo").innerHTML =
+    `节点投影矩阵一致性: <span class="badge">${consistent ? "已同步 " + hashes[0] : "不一致"}</span> ` +
+    `&nbsp;|&nbsp; 全局求解器 A<sub>global</sub> 维度 ${data.solver.A_global.length}×${data.solver.A_global.length}` +
+    ` &nbsp;|&nbsp; 汇总样本 ${data.solver.n_samples} · 分布式解 = 集中式解`;
+
+  const labels = data.nodes.map(n => n.node_id);
+  $("chartNodes").innerHTML = barChart(labels, data.nodes.map(n => n.n), "#3b6cf6");
+  $("chartRss").innerHTML = barChart(labels, data.nodes.map(n => n.rss), "#e5484d");
+  $("chartScatter").innerHTML = scatterChart(data.jl.scatter.orig, data.jl.scatter.reduced);
+  $("chartHist").innerHTML = histChart(data.jl.histogram.edges, data.jl.histogram.counts);
+
+  $("coefTable").querySelector("tbody").innerHTML = data.coefficients.map(c =>
+    `<tr><td>${esc(c.name)}</td><td class="num">${fmt(c.coef, 4)}</td>` +
+    `<td class="num">${fmt(c.se, 4)}</td><td class="num">${fmt(c.ci_lower, 4)}</td>` +
+    `<td class="num">${fmt(c.ci_upper, 4)}</td></tr>`
+  ).join("");
+}
+
+$("run").onclick = run;
+loadDatasets();
+</script>
+</body>
+</html>
